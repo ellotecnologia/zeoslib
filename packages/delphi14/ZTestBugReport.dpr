@@ -71,6 +71,10 @@ uses
   ZTestCompCore in '..\..\test\bugreport\ZTestCompCore.pas',
 //  ZTestCompMySql in '..\..\test\bugreport\ZTestCompMySql.pas',
 //  ZTestCompMSSql in '..\..\test\bugreport\ZTestCompMSSql.pas',
+{$IFDEF ENABLE_ORACLE}
+  ZTestBugDbcOracle in '..\..\test\bugreport\ZTestBugDbcOracle.pas',
+  ZTestBugCompOracle in '..\..\test\bugreport\ZTestBugCompOracle.pas',
+{$ENDIF}
   ZTestCompPostgreSql in '..\..\test\bugreport\ZTestCompPostgreSql.pas';
 //  ZTestCompASA in '..\..\test\bugreport\ZTestCompASA.pas',
 //  ZTestCompDbLib in '..\..\test\bugreport\ZTestCompDbLib.pas',
