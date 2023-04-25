@@ -56,7 +56,8 @@ Uses
   CThreads,
 {$ENDIF}{$ENDIF}
   DaemonApp, lazdaemonapp, wst_core, ZeosProxyMapperUnit, zeosproxyunit,
-  DbcProxyUtils, ZDbcProxyManagement, DbcProxyFileLogger
+  DbcProxyUtils, ZDbcProxyManagement, DbcProxyFileLogger,
+  DbcProxyLdapSecurityModule
   { add your units here };
 
 begin
