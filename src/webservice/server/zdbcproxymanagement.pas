@@ -65,12 +65,18 @@ type
     FZeosConnection: IZConnection;
     FLastAccessTime: TDateTime;
     FCriticalSection: TCriticalSection;
+    FCreationTime: TDateTime;
+    FOriginalUser: String;
+    FDatabaseName: String;
   public
     constructor Create(AConnection: IZConnection); virtual;
     destructor Destroy; override;
     property ZeosConnection: IZConnection read FZeosConnection;
     property ID: String read FID;
     property LastAccessTime: TDateTime read FLastAccessTime;
+    property CreationTime: TDateTime read FCreationTime;
+    property OriginalUser: String read FOriginalUser write FOriginalUser;
+    property DatabaseName: String read FDatabaseName write FDatabaseName;
     procedure Lock;
     procedure Unlock;
   end;
@@ -96,6 +102,7 @@ begin
   FID := GUIDToString(UUID);
   FZeosConnection := AConnection;
   FLastAccessTime := Now;
+  FCreationTime := LastAccessTime;
 end;
 
 destructor TDbcProxyConnection.Destroy;
