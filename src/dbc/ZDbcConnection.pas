@@ -1184,6 +1184,7 @@ procedure TZAbstractDbcConnection.ReleaseImmediat(const Sender: IImmediatelyRele
 var I: Integer;
   ImmediatelyReleasable: IImmediatelyReleasable;
   FError: EZSQLConnectionLost;
+  Stmts: IInterfaceList;
 begin
   FAutoCommit := True;
   if not Closed and Assigned(FOnConnectionLostError) and Assigned(AError) then begin
@@ -1192,8 +1193,12 @@ begin
   end else
     FError := nil; //satisfy compiler
   fClosed := True;
-  for I := fRegisteredStatements.Count-1 downto 0 do
-    If Supports(IZStatement(fRegisteredStatements[I]), IImmediatelyReleasable, ImmediatelyReleasable)
+  //each released stmt deregisters itself and the list shrinks: walk a copy that holds references
+  Stmts := TInterfaceList.Create;
+  for I := 0 to fRegisteredStatements.Count-1 do
+    Stmts.Add(IZStatement(fRegisteredStatements[I]));
+  for I := Stmts.Count-1 downto 0 do
+    If Supports(Stmts[I], IImmediatelyReleasable, ImmediatelyReleasable)
       and (Sender <> ImmediatelyReleasable) then
       ImmediatelyReleasable.ReleaseImmediat(Sender, AError);
   if FDisposeCodePage then
