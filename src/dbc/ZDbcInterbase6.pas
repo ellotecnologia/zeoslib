@@ -57,7 +57,7 @@ interface
 
 {$IFNDEF ZEOS_DISABLE_INTERBASE} //if set we have an empty unit
 uses
-  Classes, {$IFDEF MSEgui}mclasses,{$ENDIF} SysUtils,
+  Classes, {$IFDEF MSEgui}mclasses,{$ENDIF} SysUtils, SyncObjs,
   ZPlainFirebirdInterbaseDriver, ZCompatibility, ZDbcUtils, ZDbcIntfs, ZDbcConnection,
   ZSysUtils, ZDbcLogging, ZDbcInterbase6Utils,
   ZClasses, ZDbcFirebirdInterbase, ZExceptions;
@@ -331,6 +331,15 @@ type
   end;
 
   TZIBLegacyEventList = class(TZFirebirdInterbaseEventList)
+  private
+    FLock: TCriticalSection;
+    FCanceledBlocks: array of TZEventBlocks;
+    function QueEvents(EventBlock: PZInterbaseFirebirdEventBlock): PISC_LONG;
+    procedure RequeEvents(EventBlock: PZInterbaseFirebirdEventBlock);
+    procedure CancelBlocks;
+  public
+    constructor Create(Handler: TZOnEventHandler; AConnection: TZInterbaseFirebirdConnection); override;
+    destructor Destroy; override;
   public
     procedure AsyncQueEvents(EventBlock: PZInterbaseFirebirdEventBlock); override;
     procedure UnregisterEvents; override;
@@ -393,9 +402,11 @@ begin
     if FHandle <> 0 then begin
       Status := FPlainDriver.isc_detach_database(@FStatusVector, @FHandle);
       FHandle := 0;
+      ReleaseEventList;
       if Status <> 0 then
         HandleErrorOrWarning(lcDisconnect, @FStatusVector, FLogMessage, Self);
-    end;
+    end else
+      ReleaseEventList;
   end;
 end;
 
@@ -976,11 +987,11 @@ end;
 procedure EventCallback(UserData: PVoid; Length: ISC_USHORT; Updated: PISC_UCHAR); cdecl;
 var EventBlock: PZInterbaseFirebirdEventBlock absolute UserData;
 begin
-  if (Assigned(UserData) and Assigned(Updated) and (Length > 0)) then begin
+  if (Assigned(UserData) and Assigned(Updated) and (Length > 0)) and not EventBlock.Canceled then begin
     {$IFDEF FAST_MOVE}ZFastCode{$ELSE}System{$ENDIF}.Move(Updated^, EventBlock.result_buffer^, Length);
     EventBlock.ProcessEvents(EventBlock);
     try
-      EventBlock.AsyncQueEvents(EventBlock);
+      TZIBLegacyEventList(EventBlock.Owner).RequeEvents(EventBlock);
     except
       Exit; //called by a client library thread: an escaping exception terminates the process
     end;
@@ -990,33 +1001,98 @@ end;
 
 { TZIBLegacyEventList }
 
+constructor TZIBLegacyEventList.Create(Handler: TZOnEventHandler;
+  AConnection: TZInterbaseFirebirdConnection);
+begin
+  inherited Create(Handler, AConnection);
+  FLock := TCriticalSection.Create;
+end;
+
+destructor TZIBLegacyEventList.Destroy;
+var I, J: NativeInt;
+begin
+  inherited Destroy;
+  for I := 0 to High(FCanceledBlocks) do
+    for J := 0 to High(FCanceledBlocks[I]) do
+      with TZInterbase6Connection(Connection) do begin
+        FPlainDriver.isc_free(FCanceledBlocks[I][J].event_buffer);
+        FPlainDriver.isc_free(FCanceledBlocks[I][J].result_buffer);
+      end;
+  FreeAndNil(FLock);
+end;
+
+{ Runs in both the caller's and the client library's thread. The status vector
+  must be local: with a shared one, a thread reads the error of the other. }
+function TZIBLegacyEventList.QueEvents(
+  EventBlock: PZInterbaseFirebirdEventBlock): PISC_LONG;
+var StatusVector: TARRAY_ISC_STATUS;
+begin
+  Result := nil;
+  with TZInterbase6Connection(Connection) do
+    if FPlainDriver.isc_que_events(@StatusVector,
+      @FHandle, @Result, EventBlock.buffer_length,
+      EventBlock.event_buffer, TISC_CALLBACK(@EventCallback), PVoid(EventBlock)) <> 0 then
+        HandleErrorOrWarning(lcOther, @StatusVector, 'isc_que_events', IImmediatelyReleasable(FWeakImmediatRelPtr));
+end;
+
 procedure TZIBLegacyEventList.AsyncQueEvents(
   EventBlock: PZInterbaseFirebirdEventBlock);
+var EventId: PISC_LONG;
 begin
-  with TZInterbase6Connection(Connection) do
-    if FPlainDriver.isc_que_events(@FStatusVector,
-      @FHandle, @EventBlock.event_id, EventBlock.buffer_length,
-      EventBlock.event_buffer, TISC_CALLBACK(@EventCallback), PVoid(EventBlock)) <> 0 then
-        HandleErrorOrWarning(lcOther, @FStatusVector, 'isc_que_events', IImmediatelyReleasable(FWeakImmediatRelPtr));
+  EventId := QueEvents(EventBlock);
+  FLock.Enter;
+  try
+    //the callback may have queued the event again already: its id is the valid one
+    if EventBlock.event_id = nil then
+      EventBlock.event_id := EventId;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TZIBLegacyEventList.RequeEvents(
+  EventBlock: PZInterbaseFirebirdEventBlock);
+begin
+  FLock.Enter;
+  try
+    if not EventBlock.Canceled then
+      EventBlock.event_id := QueEvents(EventBlock);
+  finally
+    FLock.Leave;
+  end;
+end;
+
+{ isc_detach_database waits for the event thread. If that thread is calling
+  isc_que_events by then, both wait forever. So no callback may use the
+  attachment after this method. }
+procedure TZIBLegacyEventList.CancelBlocks;
+var I: NativeInt;
+begin
+  FLock.Enter;
+  try
+    for I := 0 to High(FEventBlocks) do begin
+      FEventBlocks[I].FirstTime := True;
+      FEventBlocks[I].Canceled := True;
+    end;
+  finally
+    FLock.Leave;
+  end;
 end;
 
 procedure TZIBLegacyEventList.UnregisterEvents;
 var EventBlockIdx: NativeInt;
-    EventBlock: PZInterbaseFirebirdEventBlock;
-    Status: ISC_STATUS;
+    StatusVector: TARRAY_ISC_STATUS;
 begin
+  CancelBlocks;
   with TZInterbase6Connection(Connection) do try
-    for EventBlockIdx := 0 to High(FEventBlocks) do begin
-      EventBlock := @FEventBlocks[EventBlockIdx];
-      EventBlock.FirstTime := True;
-      Status := FPlainDriver.isc_cancel_events(@FStatusVector, @FHandle, @EventBlock.event_id);
-      FPlainDriver.isc_free(EventBlock.event_buffer);
-      FPlainDriver.isc_free(EventBlock.result_buffer);
-      if Status <> 0 then
-        HandleErrorOrWarning(lcOther, @FStatusVector, 'isc_que_events', IImmediatelyReleasable(FWeakImmediatRelPtr));
-    end;
+    for EventBlockIdx := 0 to High(FEventBlocks) do
+      if FPlainDriver.isc_cancel_events(@StatusVector, @FHandle, @FEventBlocks[EventBlockIdx].event_id) <> 0 then
+        HandleErrorOrWarning(lcOther, @StatusVector, 'isc_cancel_events', IImmediatelyReleasable(FWeakImmediatRelPtr));
   finally
-    SetLength(FEventBlocks, 0);
+    //a callback may still be running: the memory is released in Destroy, after the detach
+    SetLength(FCanceledBlocks, Length(FCanceledBlocks) +1);
+    FCanceledBlocks[High(FCanceledBlocks)] := FEventBlocks;
+    FEventBlocks := nil;
   end;
 end;
 
