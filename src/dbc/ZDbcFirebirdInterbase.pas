@@ -2381,7 +2381,7 @@ begin
     and (ImmediatelyReleasable <> Sender) then
       ImmediatelyReleasable.ReleaseImmediat(Sender, AError);
     for I:= fTransactions.Count - 1 downto 0 do
-      if (fTransactions[I].QueryInterface(IImmediatelyReleasable, ImmediatelyReleasable) = S_OK)
+      if (fTransactions[I] <> nil) and (fTransactions[I].QueryInterface(IImmediatelyReleasable, ImmediatelyReleasable) = S_OK)
       and (Sender <> ImmediatelyReleasable) then
         ImmediatelyReleasable.ReleaseImmediat(Sender, AError);
   end;
