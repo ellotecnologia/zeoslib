@@ -571,6 +571,7 @@ end;
 procedure TZFirebirdConnection.InternalClose;
 begin
   inherited InternalClose;
+  ReleaseEventList;
   if FAttachment <> nil then begin
     FAttachment.detach(FStatus);
     try

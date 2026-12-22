@@ -226,7 +226,9 @@ type
     function ConstructConnectionString: SQLString;
     class function GetEventListClass: TZFirebirdInterbaseEventListClass; virtual; abstract;
   protected
+    /// <summary>Cancels the events. Descendants must call ReleaseEventList.</summary>
     procedure InternalClose; override;
+    procedure ReleaseEventList;
   public
     procedure AfterConstruction; override;
     destructor Destroy; override;
@@ -1346,8 +1348,13 @@ type
     /// <summary>register and unregister an event triggers an received event.
     ///  But we want to listen to real events only</summary>
     FirstTime: Boolean;
-    /// <summary>The offset in the envent names list we listen</summary>
-    NamesOffSet: Integer;
+    /// <summary>The event was canceled: the callback must not queue it again</summary>
+    Canceled: Boolean;
+    /// <summary>The names of the events in this block. A copy, because the callback
+    ///  may run while the list is being cleared by another thread</summary>
+    EventNames: array of SQLString;
+    /// <summary>Weak reference of the event list</summary>
+    Owner: Pointer;
     /// <summary>The returned id after register the event block</summary>
     event_id: PISC_LONG;
     /// <summary>Weak reference of the IEvents interface</summary>
@@ -1370,7 +1377,7 @@ type
     FEventBlocks: TZEventBlocks;
     FOnEventAlert: TZFirebirdInterbaseEventAlert;
   public
-    constructor Create(Handler: TZOnEventHandler; AConnection: TZInterbaseFirebirdConnection);
+    constructor Create(Handler: TZOnEventHandler; AConnection: TZInterbaseFirebirdConnection); virtual;
     destructor Destroy; override;
   public
     procedure AsyncQueEvents(EventBlock: PZInterbaseFirebirdEventBlock); virtual; abstract;
@@ -1821,11 +1828,12 @@ end;
 
 destructor TZInterbaseFirebirdConnection.Destroy;
 begin
+  if not IsClosed then
+    Close; //the event list must outlive the attachment
   FreeAndNil(FProcedureTypesCache);
   FreeAndNil(FGUIDProps);
   FreeAndNil(FSubTypeTestCharIDCache);
-  if FEventList <> nil then
-    FreeAndNil(FEventList);
+  ReleaseEventList;
   inherited Destroy;
 end;
 
@@ -2240,11 +2248,13 @@ begin
     fTransactions.Clear;
     fActiveTransaction := nil;
   end;
-  if FEventList <> nil then begin
-    if FEventList.FEventBlocks <> nil then
-      UnListen;
-    FreeAndNil(FEventList);
-  end;
+  if (FEventList <> nil) and (FEventList.FEventBlocks <> nil) then
+    UnListen;
+end;
+
+procedure TZInterbaseFirebirdConnection.ReleaseEventList;
+begin
+  FreeAndNil(FEventList);
 end;
 
 {$IFDEF FPC} {$PUSH} {$WARN 4055 off : Conversion between ordinals and pointers is not portable} {$ENDIF}
@@ -6305,12 +6315,12 @@ begin
     for i := 0 to (EventBlock.EventCount - 1) do
       if (EventCounts[i] > 0) then
         if Assigned(FOnEventAlert) then begin
-          FOnEventAlert(Self, PZEvent(Get(EventBlock.NamesOffSet+I)).Name, EventCounts[i], CancelAlerts);
+          FOnEventAlert(Self, EventBlock.EventNames[I], EventCounts[i], CancelAlerts);
           if CancelAlerts then
             Break;
         end else begin
           Event := TZFirebirdInterbaseEventData.Create;
-          Event.fName := PZEvent(Get(EventBlock.NamesOffSet+I)).Name;
+          Event.fName := EventBlock.EventNames[I];
           Event.fKind := 'Event';
           Event.fEventState := esSignaled;
           Event.FCountForEvent := EventCounts[i];
@@ -6351,11 +6361,13 @@ begin
       EventCount := IB_MAX_EVENT_BLOCK;
     EB.EventCount := EventCount;
     EB.FirstTime := True;
-    EB.NamesOffSet := OffSet;
+    EB.Owner := Self;
+    SetLength(EB.EventNames, EventCount);
     EB.ProcessEvents := ProcessEvents;
     EB.AsyncQueEvents := AsyncQueEvents;
     for i := 0 to EventCount -1 do begin
       Event := Get(Offset+i);
+      EB.EventNames[I] := Event.Name;
       {$IFDEF UNICODE}
       EPBRawArray[I] := ZUnicodeToRaw(Event.Name, FConnection.ConSettings.ClientCodePage.CP);
       {$ELSE}
