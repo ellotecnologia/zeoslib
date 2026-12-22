@@ -979,7 +979,11 @@ begin
   if (Assigned(UserData) and Assigned(Updated) and (Length > 0)) then begin
     {$IFDEF FAST_MOVE}ZFastCode{$ELSE}System{$ENDIF}.Move(Updated^, EventBlock.result_buffer^, Length);
     EventBlock.ProcessEvents(EventBlock);
-    EventBlock.AsyncQueEvents(EventBlock);
+    try
+      EventBlock.AsyncQueEvents(EventBlock);
+    except
+      Exit; //called by a client library thread: an escaping exception terminates the process
+    end;
     EventBlock.FirstTime := False
   end;
 end;
