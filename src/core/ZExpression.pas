@@ -374,6 +374,10 @@ implementation
 uses
   ZMessages, ZExprToken, ZVariables, ZFunctions, ZMatchPattern;
 
+var
+  { created in the unit's initialization: no race between threads }
+  SharedDefaultFunctions: IZFunctionsList;
+
 { TZExecutionStack }
 
 constructor TZExecutionStack.Create;
@@ -460,7 +464,13 @@ constructor TZExpression.Create;
 begin
   FTokenizer := TZExpressionTokenizer.Create;
   FDefaultVariables := TZVariablesList.Create;
-  FDefaultFunctions := TZDefaultFunctionsList.Create;
+  { Ello/TT-4102: building the default function list registers 134 functions,
+    each record with an UpperCase and a linear scan to detect duplicates -- 4,186
+    comparisons. This ran in the constructor of EVERY TZQuery
+    (ZAbstractRODataset.pas creates a TZExpression for the filter), even with no
+    filter at all. The list is immutable once built and the functions are
+    stateless, so one instance per process is enough. }
+  FDefaultFunctions := SharedDefaultFunctions;
   FVariantManager := TZSoftVariantManager.Create;
   FParser := TZExpressionParser.Create(FTokenizer);
   FAutoVariables := True;
@@ -760,5 +770,11 @@ begin
     raise TZExpressionError.Create(SInternalError);
   Result := Stack.Pop;
 end;
+
+initialization
+  SharedDefaultFunctions := TZDefaultFunctionsList.Create;
+
+finalization
+  SharedDefaultFunctions := nil;
 
 end.

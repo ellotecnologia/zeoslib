@@ -216,6 +216,12 @@ type
     FLastWarning: EZSQLWarning;
     FEventList: TZFirebirdInterbaseEventList;
     FConnectionLost: Boolean;
+    { Ello/TT-4102: the tokenizer and the analyser were built on every call, and
+      LoadColumns calls both on every query open. Building the tokenizer costs
+      ~0.25 ms (a symbol tree with 256 children). They are stateless parsing
+      objects, so one instance per connection is enough. }
+    FTokenizer: IZTokenizer;
+    FStatementAnalyser: IZStatementAnalyser;
     procedure DetermineClientTypeAndVersion;
     procedure AssignISC_Parameters;
     procedure TransactionParameterPufferChanged;
@@ -2076,7 +2082,9 @@ end;
 
 function TZInterbaseFirebirdConnection.GetStatementAnalyser: IZStatementAnalyser;
 begin
-  Result := TZInterbaseStatementAnalyser.Create;
+  if FStatementAnalyser = nil then
+    FStatementAnalyser := TZInterbaseStatementAnalyser.Create;
+  Result := FStatementAnalyser;
 end;
 
 function TZInterbaseFirebirdConnection.GetSubTypeTextCharSetID(const TableName,
@@ -2111,7 +2119,9 @@ end;
 
 function TZInterbaseFirebirdConnection.GetTokenizer: IZTokenizer;
 begin
-  Result := TZInterbaseTokenizer.Create;
+  if FTokenizer = nil then
+    FTokenizer := TZInterbaseTokenizer.Create;
+  Result := FTokenizer;
 end;
 
 function TZInterbaseFirebirdConnection.GetConnection: IZConnection;
@@ -2826,39 +2836,84 @@ end;
 {**
   Initializes columns with additional data.
 }
+{ Ello/TT-4102: the original version scanned ALL the table's columns for EACH
+  column of the query -- a quadratic loop. In a SELECT * of a 79-column table
+  this is up to 6,241 comparisons, each materializing a string, on every query
+  open.
+
+  Now the columns are grouped by table and each table is scanned ONCE, matching
+  by binary search in a sorted list. Same result: the same columns receive
+  FillColumInfoFromGetColumnsRS with the same catalog row. }
 procedure TZInterbaseFirebirdResultSetMetadata.LoadColumns;
 var
   Current: TZColumnInfo;
-  I: Integer;
+  I, J: Integer;
   TableColumns: IZResultSet;
   Connection: IZConnection;
   IdentifierConverter: IZIdentifierConverter;
   Analyser: IZStatementAnalyser;
   Tokenizer: IZTokenizer;
+  TableNames, PendingColumns: TStringList;
+  ColName: String;
 begin
   Connection := Metadata.GetConnection;
   Analyser := Connection.GetStatementAnalyser;
   Tokenizer := Connection.GetTokenizer;
   IdentifierConverter := Metadata.GetIdentifierConverter;
+  TableNames := nil;
   try
-    if Analyser.DefineSelectSchemaFromQuery(Tokenizer, SQL) <> nil then
+    if Analyser.DefineSelectSchemaFromQuery(Tokenizer, SQL) <> nil then begin
+      { group the query's columns by table }
+      TableNames := TStringList.Create;
+      TableNames.CaseSensitive := True;
+      TableNames.Sorted := True;
       for I := 0 to ResultSet.ColumnsInfo.Count - 1 do begin
         Current := TZColumnInfo(ResultSet.ColumnsInfo[i]);
         ClearColumn(Current);
         if Current.TableName = '' then
           continue;
-        TableColumns := Metadata.GetColumns(Current.CatalogName, Current.SchemaName, Metadata.AddEscapeCharToWildcards(IdentifierConverter.Quote(Current.TableName, iqTable)),'');
-        if TableColumns <> nil then begin
-          TableColumns.BeforeFirst;
-          while TableColumns.Next do
-            if TableColumns.GetString(ColumnNameIndex) = Current.ColumnName then begin
-              FillColumInfoFromGetColumnsRS(Current, TableColumns, Current.ColumnName);
-              Break;
-            end;
+        J := TableNames.IndexOf(Current.TableName);
+        if J < 0 then begin
+          PendingColumns := TStringList.Create;
+          PendingColumns.CaseSensitive := True;
+          PendingColumns.Sorted := True;
+          PendingColumns.Duplicates := dupAccept;
+          J := TableNames.AddObject(Current.TableName, PendingColumns);
         end;
+        TStringList(TableNames.Objects[J]).AddObject(Current.ColumnName, Current);
       end;
+
+      { one catalog scan per table }
+      for I := 0 to TableNames.Count - 1 do begin
+        PendingColumns := TStringList(TableNames.Objects[I]);
+        if PendingColumns.Count = 0 then
+          Continue;
+        Current := TZColumnInfo(PendingColumns.Objects[0]);
+        TableColumns := Metadata.GetColumns(Current.CatalogName, Current.SchemaName, Metadata.AddEscapeCharToWildcards(IdentifierConverter.Quote(TableNames[I], iqTable)),'');
+        if TableColumns = nil then
+          Continue;
+        TableColumns.BeforeFirst;
+        while TableColumns.Next and (PendingColumns.Count > 0) do begin
+          ColName := TableColumns.GetString(ColumnNameIndex);
+          J := PendingColumns.IndexOf(ColName);
+          { the same column may appear more than once in the query }
+          while J >= 0 do begin
+            Current := TZColumnInfo(PendingColumns.Objects[J]);
+            FillColumInfoFromGetColumnsRS(Current, TableColumns, Current.ColumnName);
+            PendingColumns.Delete(J);
+            J := PendingColumns.IndexOf(ColName);
+          end;
+        end;
+        TableColumns := nil;
+      end;
+    end;
   finally
     TableColumns := nil;
+    if TableNames <> nil then begin
+      for I := 0 to TableNames.Count - 1 do
+        TableNames.Objects[I].Free;
+      TableNames.Free;
+    end;
     Connection := nil;
     Analyser := nil;
     Tokenizer := nil;
